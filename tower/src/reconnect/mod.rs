@@ -169,3 +169,133 @@ where
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    struct InnerSvc {
+        ready_err: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Service<()> for InnerSvc {
+        type Response = ();
+        type Error = &'static str;
+        type Future = std::future::Ready<Result<(), &'static str>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            if self.ready_err {
+                Poll::Ready(Err("inner_ready_err"))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn call(&mut self, _: ()) -> Self::Future {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(()))
+        }
+    }
+
+    struct CountingMake {
+        make_calls: Arc<AtomicUsize>,
+        inner_calls: Arc<AtomicUsize>,
+        fail_first: bool,
+        inner_ready_err: bool,
+    }
+
+    impl Service<()> for CountingMake {
+        type Response = InnerSvc;
+        type Error = &'static str;
+        type Future = std::future::Ready<Result<InnerSvc, &'static str>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: ()) -> Self::Future {
+            let n = self.make_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first && n == 0 {
+                std::future::ready(Err("connect_err"))
+            } else {
+                std::future::ready(Ok(InnerSvc {
+                    ready_err: self.inner_ready_err,
+                    calls: self.inner_calls.clone(),
+                }))
+            }
+        }
+    }
+
+    #[test]
+    fn poll_ready_is_idempotent_with_pending_connect_error() {
+        let make_calls = Arc::new(AtomicUsize::new(0));
+        let inner_calls = Arc::new(AtomicUsize::new(0));
+        let mk = CountingMake {
+            make_calls: make_calls.clone(),
+            inner_calls: inner_calls.clone(),
+            fail_first: true,
+            inner_ready_err: false,
+        };
+        let mut svc = Reconnect::new(mk, ());
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // First poll_ready fails make_service and defers error to call().
+        assert!(matches!(svc.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(make_calls.load(Ordering::SeqCst), 1);
+
+        // Second poll_ready before call() must be idempotent: it must NOT call
+        // make_service again and leak a connected service while self.error is set.
+        assert!(matches!(svc.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(
+            make_calls.load(Ordering::SeqCst),
+            1,
+            "second poll_ready unexpectedly called make_service while connect error was pending"
+        );
+
+        // call() surfaces the deferred connect error.
+        let mut fut = svc.call(());
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(Err(_))));
+        assert_eq!(inner_calls.load(Ordering::SeqCst), 0);
+
+        // Next poll_ready + call now connects cleanly and succeeds.
+        assert!(matches!(svc.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(make_calls.load(Ordering::SeqCst), 2);
+        let mut fut2 = svc.call(());
+        assert!(matches!(Pin::new(&mut fut2).poll(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(inner_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn poll_ready_does_not_spin_forever_when_fresh_service_errors() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let make_calls = Arc::new(AtomicUsize::new(0));
+            let inner_calls = Arc::new(AtomicUsize::new(0));
+            let mk = CountingMake {
+                make_calls: make_calls.clone(),
+                inner_calls,
+                fail_first: false,
+                inner_ready_err: true,
+            };
+            let mut svc = Reconnect::new(mk, ());
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let res = svc.poll_ready(&mut cx);
+            let _ = tx.send((res.is_ready(), make_calls.load(Ordering::SeqCst)));
+        });
+
+        let (is_ready, calls) = rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("Reconnect::poll_ready spun infinitely when freshly connected service failed poll_ready");
+        assert!(is_ready);
+        assert_eq!(calls, 1);
+    }
+}
+
