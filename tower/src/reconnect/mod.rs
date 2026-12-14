@@ -82,6 +82,10 @@ where
     type Future = ResponseFuture<S::Future, M::Error>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.error.is_some() {
+            return Poll::Ready(Ok(()));
+        }
+        let mut connected_in_this_poll = false;
         loop {
             match &mut self.state {
                 State::Idle => {
@@ -103,6 +107,7 @@ where
                     match Pin::new(f).poll(cx) {
                         Poll::Ready(Ok(service)) => {
                             self.state = State::Connected(service);
+                            connected_in_this_poll = true;
                         }
                         Poll::Pending => {
                             trace!("poll_ready; not ready");
@@ -127,9 +132,12 @@ where
                             trace!("poll_ready; not ready");
                             return Poll::Pending;
                         }
-                        Poll::Ready(Err(_)) => {
+                        Poll::Ready(Err(e)) => {
                             trace!("poll_ready; error");
                             self.state = State::Idle;
+                            if connected_in_this_poll {
+                                return Poll::Ready(Err(e.into()));
+                            }
                         }
                     }
                 }
